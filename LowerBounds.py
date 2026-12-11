@@ -51,9 +51,9 @@ def FSB(X, r, display = False, seed = None, time_limit = None):
 
     for i in range(m):
         for j in range(n):
-            if   X[i,j] >  1e-6: X[i,j] =  1.0
-            elif X[i,j] < -1e-6: X[i,j] = -1.0
-            else:                X[i,j] =  0.0
+            if   X[i,j] > 0 : X[i,j] =  1.0
+            elif X[i,j] < 0 : X[i,j] = -1.0
+            else:             X[i,j] =  0.0
 
     udisj = np.any(X < 0)
 
@@ -118,9 +118,9 @@ def RCB(X, r, display = False, seed = None, time_limit = None):
     m, n  = X.shape
     for i in range(m):
         for j in range(n):
-            if   X[i,j] >  1e-6: Z[i,j] =  1.0
-            elif X[i,j] < -1e-6: Z[i,j] = -1.0
-            else:                Z[i,j] =  0.0
+            if   X[i,j] > 0 : Z[i,j] =  1.0
+            elif X[i,j] < 0 : Z[i,j] = -1.0
+            else:             Z[i,j] =  0.0
     
     udisj = np.any(Z < 0)
 
