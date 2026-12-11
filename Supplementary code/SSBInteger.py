@@ -1,4 +1,5 @@
 import time
+from fractions import Fraction
 from math import ceil
 
 import numpy as np
@@ -8,7 +9,10 @@ from gurobipy import GRB
 
 def SSBInteger(X, display = False, tol = 1e-6, delta = 0.01, mip_gap = 1e-4,
                steps = True, seed = 0, time_limit = None):
-    if np.iscomplexobj(X):
+    """Return k, B, U and elapsed seconds; k is None when the integer is unresolved."""
+    start_time = time.perf_counter()
+    original = np.asarray(X)
+    if np.iscomplexobj(original):
         raise ValueError("X must be a real, nonnegative matrix.")
     X = np.asarray(X, dtype=float)
     if X.ndim != 2 or not np.all(np.isfinite(X)) or np.any(X < 0):
@@ -17,7 +21,68 @@ def SSBInteger(X, display = False, tol = 1e-6, delta = 0.01, mip_gap = 1e-4,
     if not np.any(X):
         return 0, 0.0, 0.0, 0.0
 
-    start_time = time.perf_counter()
+    # An exact rank-one test avoids numerical ambiguity at the first integer.
+    # Python integer ratios preserve the stored entries, including binary floats.
+    if original.dtype.kind in "biuf":
+        i, j = np.unravel_index(X.argmax(), X.shape)
+
+        def exact(value):
+            return Fraction(*value.item().as_integer_ratio())
+
+        row = [exact(value) for value in original[i]]
+        col = [exact(value) for value in original[:, j]]
+        if all(exact(original[a, b]) * row[j] == col[a] * row[b]
+               for a, b in np.ndindex(X.shape)):
+            return 1, 1.0, 1.0, time.perf_counter() - start_time
+
+    atoms = []
+    checked_at = -1
+    upper_cap = min(m, n)
+
+    def verify_upper(k):
+        # LP dual weights propose a decomposition of X into rank-one atoms.
+        # Rational reconstruction proposes the factors; exact arithmetic checks them.
+        def rational(value):
+            return Fraction(float(value)).limit_denominator(10000)
+
+        values = np.array([[exact(v) for v in row] for row in original], dtype=object)
+        residual = values.copy()
+        cost = Fraction(0)
+        for (u, v), weight in zip(atoms, modelLP.getAttr("Pi")):
+            weight = rational(weight)
+            if weight <= 0:
+                continue
+            left = [rational(a) for a in u]
+            right = [rational(b) * Fraction(float(s)) for b, s in zip(v, scale)]
+            atom = np.outer(left, right)
+            if np.any(atom < 0) or np.any(atom > values):
+                return False
+            residual -= weight * atom
+            cost += weight
+        if np.any(residual < 0):
+            return False
+        # Each remaining positive entry can be supplied by a singleton atom.
+        positive = residual > 0
+        return cost + sum(residual[positive] / values[positive]) <= k
+
+    def integer_bound(B, U):
+        nonlocal checked_at, upper_cap
+        if B > U:
+            return None
+        margin = max(tol, 1e-6) * max(1.0, abs(B), abs(U))
+        lower = max(1, ceil(B - margin))
+        upper = min(upper_cap, ceil(U + margin))
+        if lower == upper:
+            return lower
+        # When only the upper margin prevents agreement, try an exact upper bound.
+        if (lower == ceil(U) and lower < upper and original.dtype.kind in "biuf"
+                and atoms and checked_at != len(atoms) and modelLP.Status == GRB.OPTIMAL):
+            checked_at = len(atoms)
+            if verify_upper(lower):
+                upper_cap = lower
+                return lower
+        return None
+
     maskX_pos  = X > 0
     maxima     = X.max(axis=0)
     scale      = np.where((maxima > 0) & ((maxima < 1) | (maxima > 1e6)), maxima, 1.0)
@@ -61,7 +126,7 @@ def SSBInteger(X, display = False, tol = 1e-6, delta = 0.01, mip_gap = 1e-4,
         v      = X.max(axis=0)
 
         if steps and delta is not None: print(f"SSBInteger - Delta = {delta}")
-        while B <= U and ceil(B) != ceil(U):
+        while B <= U and integer_bound(B, U) is None:
             if time_limit is not None and time.perf_counter() - start_time >= time_limit: break
             early_stop = False
             if delta is not None:
@@ -79,7 +144,7 @@ def SSBInteger(X, display = False, tol = 1e-6, delta = 0.01, mip_gap = 1e-4,
             if modelNCVX.Status in (GRB.OPTIMAL, GRB.USER_OBJ_LIMIT, GRB.TIME_LIMIT, GRB.INTERRUPTED) and 0 < alpha_bar < GRB.INFINITY:
                 B = max(B, U / alpha_bar)
             if steps: print(f"SSBInteger - Iter={nbrect} - B = {B} - U = {U}")
-            if B > U or ceil(B) == ceil(U): break
+            if B > U or integer_bound(B, U) is not None: break
             if modelNCVX.Status not in (GRB.OPTIMAL, GRB.USER_OBJ_LIMIT) or modelNCVX.SolCount == 0: break
 
             u, v   = u_var.X, v_var.X
@@ -98,7 +163,7 @@ def SSBInteger(X, display = False, tol = 1e-6, delta = 0.01, mip_gap = 1e-4,
                 if modelNCVX.Status in (GRB.OPTIMAL, GRB.USER_OBJ_LIMIT, GRB.TIME_LIMIT, GRB.INTERRUPTED) and 0 < alpha_bar < GRB.INFINITY:
                     B = max(B, U / alpha_bar)
                 if steps: print(f"SSBInteger - Iter={nbrect} - B = {B} - U = {U}")
-                if B > U or ceil(B) == ceil(U): break
+                if B > U or integer_bound(B, U) is not None: break
                 if modelNCVX.Status not in (GRB.OPTIMAL, GRB.USER_OBJ_LIMIT) or modelNCVX.SolCount == 0: break
                 u, v   = u_var.X, v_var.X
                 prodLR = u @ L @ v
@@ -123,6 +188,7 @@ def SSBInteger(X, display = False, tol = 1e-6, delta = 0.01, mip_gap = 1e-4,
             if prodLR <= 1.0: break
 
             nbrect += 1
+            atoms.append((u, v))
             modelLP.addConstr(u @ (Lvar @ v) <= 1)
             if time_limit is not None:
                 modelLP.Params.TimeLimit = max(0, time_limit - (time.perf_counter() - start_time))
@@ -132,7 +198,8 @@ def SSBInteger(X, display = False, tol = 1e-6, delta = 0.01, mip_gap = 1e-4,
             L = Lvar.X
             U = float((L * X).sum())
 
+        k = integer_bound(B, U)
+
     runtime = time.perf_counter() - start_time
-    k = ceil(B) if B <= U and ceil(B) == ceil(U) else None
     if steps: print(f"SSBInteger = {k} - B = {B} - U = {U} - time: {runtime:.2f} seconds")
     return k, B, U, runtime
