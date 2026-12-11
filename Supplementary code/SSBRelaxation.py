@@ -5,8 +5,10 @@ To reproduce the single-thread timings, set OPENBLAS_NUM_THREADS,
 MKL_NUM_THREADS, BLIS_NUM_THREADS and OMP_NUM_THREADS to 1 before starting Python.
 
 From the repository root:
+    import sys
+    sys.path.insert(0, "Supplementary code")
     from LowerBounds import slackngon
-    from supplementary_codes.SSBRelaxation import SSBRelaxation
+    from SSBRelaxation import SSBRelaxation
     value, seconds = SSBRelaxation(slackngon(8))
 """
 
@@ -31,15 +33,28 @@ def SSBRelaxation(X, display=False, tol=1e-7, max_iters=100000):
     if X.ndim != 2 or not X.size or not np.isfinite(X).all() or np.any(X < 0):
         raise ValueError("X must be a nonempty finite nonnegative matrix.")
 
+    if not np.any(X):
+        return 0.0, perf_counter() - start
+
+    # Positive diagonal row and column scaling preserves this SDP value.
+    # Bring very small or large rows/columns to unit maximum before squaring.
+    positive = X > 0
+    for axis in (1, 0):
+        maxima = X.max(axis=axis, keepdims=True)
+        rescale = (maxima > 0) & ((maxima < 1) | (maxima > 1e6))
+        if np.any(rescale):
+            X = X / np.where(rescale, maxima, 1.0)
+
     # Number the positive entries in column order. Zero entries have index -1.
     m, n = X.shape
     vec = X.ravel(order="F")
-    x = vec[vec > 0]
+    support = positive.ravel(order="F")
+    x = vec[support]
+    if np.any(x**2 == 0):
+        raise ValueError("Some positive entries underflow when squared. Rescale the input.")
     p = len(x)
-    if p == 0:
-        return 0.0, perf_counter() - start
     index = np.full(m * n, -1, dtype=int)
-    index[vec > 0] = np.arange(p)
+    index[support] = np.arange(p)
     index = index.reshape((m, n), order="F")
 
     # The variables are t followed by the lower triangle of symmetric Y.
